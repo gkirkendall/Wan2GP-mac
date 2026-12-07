@@ -13,7 +13,8 @@ from tqdm import tqdm
 from transformers import AutoTokenizer, Qwen2VLImageProcessorFast, Qwen2VLProcessor
 from transformers.processing_utils import ProcessorMixin
 
-from mmgp import offload
+from mmgp import offload, runtime
+from shared.attention_kit import compact_prompt_padding
 from shared.utils import files_locator as fl
 from shared.utils.gguf_mapping import has_standard_gguf_tensor_names, remap_state_dict_triplet
 from shared.utils.text_encoder_cache import TextEncoderCache
@@ -59,10 +60,9 @@ def _prepare(img, txtlen, patch, txtmask):
     imgids[..., 1] = torch.arange(h_, device=img.device)[:, None]
     imgids[..., 2] = torch.arange(w_, device=img.device)[None, :]
     imgpos = repeat(imgids, "h w three -> b (h w) three", b=b, three=3)
-    imgmask = torch.ones(b, h_ * w_, device=img.device, dtype=torch.bool)
     img = rearrange(img, "b c (h ph) (w pw) -> b (h w) (c ph pw)", ph=patch, pw=patch)
     txtpos = torch.zeros(b, txtlen, 3, device=img.device)
-    mask = torch.cat((txtmask, imgmask), dim=1)
+    mask = None if txtmask is None else torch.cat((txtmask, txtmask.new_ones(b, h_ * w_)), dim=1)
     pos = torch.cat((txtpos, imgpos), dim=1)
     return img, pos, mask
 
@@ -338,7 +338,6 @@ class Krea2Pipeline:
             true_cfg_scale = guidance + 1.0 if cfg else 1.0
             NAG = None
             nagtxt = nagtxtmask = None
-            context_len = txt.shape[1]
             if float(NAG_scale) > 1.0 and not cfg:
                 nagtxt, nagtxtmask = self._encode_prompts(negative_prompts, device, dtype, images=grounding_images)
                 if nagtxt is None:
@@ -347,11 +346,15 @@ class Krea2Pipeline:
                 txtmask = torch.cat((txtmask, txtmask.new_zeros(txtmask.shape[0], context_len - txtmask.shape[1])), dim=1)
                 nagtxtmask = torch.cat((nagtxtmask, nagtxtmask.new_zeros(nagtxtmask.shape[0], context_len - nagtxtmask.shape[1])), dim=1)
                 NAG = {"scale": float(NAG_scale), "tau": float(NAG_tau), "alpha": float(NAG_alpha), "cap_embed_len": context_len, "prefix_len": 0}
+            else:
+                txt, txtmask = compact_prompt_padding(txt, txtmask)
+                context_len = txt.shape[1]
             x, pos, mask = _prepare(noise, context_len, patch, txtmask)
             if cfg:
                 untxt, untxtmask = self._encode_prompts(negative_prompts, device, dtype, images=grounding_images)
                 if untxt is None:
                     return None
+                untxt, untxtmask = compact_prompt_padding(untxt, untxtmask)
                 _, unpos, unmask = _prepare(noise, untxt.shape[1], patch, untxtmask)
         x1 = (256 // align) ** 2
         x2 = (1280 // align) ** 2
@@ -373,12 +376,15 @@ class Krea2Pipeline:
                 ref_pos[..., 1] = (torch.arange(grid_h, device=device) + offset_h).view(-1, 1).expand(grid_h, grid_w).reshape(-1)
                 ref_pos[..., 2] = (torch.arange(grid_w, device=device) + offset_w).view(1, -1).expand(grid_h, grid_w).reshape(-1)
                 reference_positions.append(ref_pos)
-                reference_masks.append(torch.ones(batch_size, grid_h * grid_w, device=device, dtype=torch.bool))
+                if mask is not None or (cfg and unmask is not None):
+                    reference_masks.append(torch.ones(batch_size, grid_h * grid_w, device=device, dtype=torch.bool))
             pos = torch.cat([pos[:, :context_len]] + reference_positions + [pos[:, context_len:]], dim=1)
-            mask = torch.cat([mask[:, :context_len]] + reference_masks + [mask[:, context_len:]], dim=1)
+            if mask is not None:
+                mask = torch.cat([mask[:, :context_len]] + reference_masks + [mask[:, context_len:]], dim=1)
             if cfg:
                 unpos = torch.cat([unpos[:, :untxt.shape[1]]] + reference_positions + [unpos[:, untxt.shape[1]:]], dim=1)
-                unmask = torch.cat([unmask[:, :untxt.shape[1]]] + reference_masks + [unmask[:, untxt.shape[1]:]], dim=1)
+                if unmask is not None:
+                    unmask = torch.cat([unmask[:, :untxt.shape[1]]] + reference_masks + [unmask[:, untxt.shape[1]:]], dim=1)
         if NAG is not None:
             NAG["query_start"] = context_len + sum(tokens.shape[1] for tokens in reference_tokens)
             NAG["query_end"] = NAG["query_start"] + img.shape[1]
@@ -670,7 +676,7 @@ def _build_krea2_text_encoder_preprocessor(text_config):
     return preprocess_state_dict
 
 
-def _load_text_encoder(text_encoder_filename, config_path, dtype, with_vision=False, vision_encoder_filename=None):
+def _load_text_encoder(text_encoder_filename, config_path, dtype, with_vision=False):
     register_qwen3_vl_config()
     config = Qwen3VLConfig.from_json_file(config_path)
     with init_empty_weights(include_buffers=True):
@@ -685,12 +691,11 @@ def _load_text_encoder(text_encoder_filename, config_path, dtype, with_vision=Fa
         default_dtype=dtype,
         preprocess_sd=_build_krea2_text_encoder_preprocessor(config.text_config),
     )
-    if with_vision:
-        if vision_encoder_filename is None:
-            raise ValueError("Krea2 edit requires a standalone Qwen3-VL vision encoder checkpoint.")
+    runtime.lookup_on_cpu(text_encoder.language_model.embed_tokens)  # the 0.7 GB token table stays in RAM: mmgp looks up the prompt's rows on the CPU
+    if with_vision:  # the shared checkpoint holds the vision tower beside the language model
         offload.load_model_data(
             text_encoder.visual,
-            vision_encoder_filename,
+            text_encoder_filename,
             modelPrefix="visual",
             writable_tensors=False,
             default_dtype=dtype,
@@ -726,22 +731,13 @@ class model_factory:
         text_encoder_folder = model_def["text_encoder_folder"]
         text_encoder_config_path = fl.locate_file(os.path.join(text_encoder_folder, "config.json"))
         edit = base_model_type in ("krea2_raw_edit", "krea2_turbo_edit")
-        vision_encoder_filename = None
-        if edit:
-            vision_encoder_filename = fl.locate_file(model_def["vision_encoder_filename"])
-        text_encoder = _load_text_encoder(
-            text_encoder_filename,
-            text_encoder_config_path,
-            dtype,
-            with_vision=edit,
-            vision_encoder_filename=vision_encoder_filename,
-        )
+        text_encoder = _load_text_encoder(text_encoder_filename, text_encoder_config_path, dtype, with_vision=edit)
         tokenizer_config = fl.locate_file(os.path.join(text_encoder_folder, "tokenizer_config.json"))
         fl.locate_file(os.path.join(text_encoder_folder, "tokenizer.json"))
         fl.locate_file(os.path.join(text_encoder_folder, "chat_template.jinja"))
         tokenizer_path = os.path.dirname(tokenizer_config)
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, max_length=512, trust_remote_code=True, extra_special_tokens={})
-        image_processor = Qwen2VLImageProcessorFast.from_pretrained(tokenizer_path)
+        image_processor = Qwen2VLImageProcessorFast.from_pretrained(fl.locate_file(os.path.join(text_encoder_folder, "preprocessor_config.json")))  # located per file: a same-named folder in another checkpoint root must not shadow it
         processor = Krea2Qwen3VLProcessor(image_processor, tokenizer)
         vae = load_vae(model_def, VAE_upsampling)
         self.pipeline = Krea2Pipeline(transformer, vae, Qwen3VLConditioner(text_encoder, tokenizer, processor), dtype=dtype)

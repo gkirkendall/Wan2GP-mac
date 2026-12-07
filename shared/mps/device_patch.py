@@ -4,6 +4,7 @@ Import EARLY at startup — BEFORE any mmgp import. Patches torch.cuda functions
 to redirect to MPS, disables torch.compile (CUDA-less PyTorch build), and adds
 stub attributes for CUDA-only code paths.
 """
+import time as _time
 import os
 import sys
 import types
@@ -38,9 +39,17 @@ def apply_mps_patch():
     # completes, so an event that never waits lets the CPU overwrite weights before MPS has copied them.
     # MPS runs GPU work in order on one queue, so a full synchronize is all a wait needs.
     class _MpsBarrierEvent:
-        def __init__(self, *a, **kw): pass
-        def record(self, *a, **kw): pass
-        def elapsed_time(self, *a, **kw): return 0.0
+        # Wan2GP-mac: with enable_timing, record() waits for the GPU and keeps the time, so elapsed_time() measures (mmgp 4.8 sizes its
+        # work by such probes; 0.0 made them divide by zero). Without it, record() stays free.
+        def __init__(self, *a, enable_timing=False, **kw): self._timing, self._t = enable_timing, None
+        def record(self, *a, **kw):
+            if self._timing:
+                _torch.mps.synchronize()
+                self._t = _time.perf_counter()
+        def elapsed_time(self, end_event, *a, **kw):
+            if self._t is None or getattr(end_event, "_t", None) is None:
+                return 0.0
+            return max((end_event._t - self._t) * 1000.0, 1e-3)
         def synchronize(self, *a, **kw): _torch.mps.synchronize()
         def wait(self, *a, **kw): _torch.mps.synchronize()
         def query(self):
@@ -66,6 +75,8 @@ def apply_mps_patch():
             _torch.cuda._device_props_cache = self
         multi_processor_count = 0
         warp_size = 32
+        L2_cache_size = 1 << 30  # Wan2GP-mac: read by mlp_chunk_rows (shared/kernels/ops.py) to size MLP chunks only; Metal reports none, and unified memory gains nothing from cache-sized chunks: large = unchunked
+        is_integrated = False  # Wan2GP-mac: keeps mmgp on its copying path (the one tested on the Mac), not CUDA's mapped host memory
 
     class _DummyDeviceContext:
         def __init__(self, device=None): pass

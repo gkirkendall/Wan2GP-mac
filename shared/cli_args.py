@@ -23,14 +23,14 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--save-speakers", action="store_true", help="save proprocessed audio track with extract speakers for debugging or editing")
     add("--debug-gen-form", action="store_true", help="View form generation / refresh time")
     add("--betatest", action="store_true", help="test unreleased features")
-    add("--vram-safety-coefficient", type=float, default=0.8, help="max VRAM (between 0 and 1) that should be allocated to preloaded models")
+    add("--vram-safety-coefficient", type=float, default=0.85, help="max VRAM (between 0 and 1) that should be allocated to preloaded models")
     add("--share", action="store_true", help="Create a shared URL to access webserver remotely")
     add("--lock-config", action="store_true", help="Prevent modifying the configuration from the web interface")
     add("--lock-model", action="store_true", help="Prevent switch models")
     add("--save-quantized", action="store_true", help="Save a quantized version of the current model")
     add("--convrot", action="store_true", help="Save INT8 ConvRot instead of Quanto INT8 (requires --save-quantized)")
     add("--test", action="store_true", help="Load the model and exit generation immediately")
-    add("--preload", type=str, default="0", help="Megabytes of each model to preload in VRAM (initial budget for dynamic profiles 1/3; overrides the Configuration preload of every kind of output)")
+    add("--preload", type=str, default="0", help="Megabytes of each model to preload in VRAM, at least (initial budget for dynamic profiles 1/3; overrides the Configuration preload of every kind of output)")
     add("--multiple-images", action="store_true", help="Allow inputting multiple images with image to video")
     add("--loras", type=str, default="", help="Root folder for LoRAs (default: loras)")
     add("--lora-config", type=load_lora_config, default={}, metavar="FILE", help="JSON mapping LoRA subfolder names to directory paths")
@@ -39,7 +39,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--settings", type=str, default="settings", help="Path to settings folder")
     add("--config", type=str, default="", help=f"Path to config folder for {config_filename} and queue.zip")
     add("--profile", type=str, default=-1, help="Profile No")
-    add("--verbose", type=str, default=1, help="Verbose level")
+    add("--verbose", type=str, default=1, help="Verbosity level (default: 1). Level 2 or higher shows WGPKernels autotuning details.")
     add("--debug-deepy", type=str, default=None, help="Enable Deepy verbose debug logging and write it to the given folder")
     add("--deepy-sessions-dir", type=str, default="", metavar="FOLDER", help="Store persistent Deepy sessions in FOLDER (default: ./deepy_sessions)")
     add("--workspaces-dir", type=str, default="", metavar="FOLDER", help="Workspace manifests and dedicated media folders (overrides Configuration / Outputs; default: ./workspaces)")
@@ -53,9 +53,17 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--server-port", type=str, default=0, help="Server port")
     add("--theme", type=str, default="", help="set UI Theme")
     add("--perc-reserved-mem-max", type=float, default=0, help="Share of RAM that pinning may lock, as a fraction, e.g. 0.4 (default: the Configuration setting, else 0.4 on Windows and 0.6 on Linux)")
-    add("--vram-debug", type=float, default=0, metavar="MIN_MB", help="Debug mode of the MMGP VRAM allocator: records the allocations of MIN_MB and more (module, tags, Python stack) and writes after each generation a report of the tensors alive at the peak of each phase in <outputs>/vram_debug")
-    add("--ram-debug", type=float, nargs="?", const=16, default=0, metavar="MIN_MB", help="RAM debug mode (MIN_MB 16 when omitted): after each generation and each model release, writes in <outputs>/ram_debug a report of where the process's RAM goes (PyTorch and C allocators with what they keep free, pinned memory, CUDA, mapped files, the objects alive and what holds them) with the peak of each phase; CPU allocations of MIN_MB and more are traced to their source")
+    # Development tools, not listed: reports of the VRAM alive at each phase's peak (allocations of MIN_MB and more) after each generation in
+    # <outputs>/vram_debug, and of where the RAM goes (MIN_MB 16 when omitted) after each generation and model release in <outputs>/ram_debug
+    add("--vram-debug", type=float, default=0, metavar="MIN_MB", help=argparse.SUPPRESS)
+    add("--ram-debug", type=float, nargs="?", const=16, default=0, metavar="MIN_MB", help=argparse.SUPPRESS)
     add("--ram-allocator", choices=["default", "mmgp"], default=None, help="RAM allocator for CPU tensors, applied at startup: mmgp (MMGP RAM Allocator, the default: the RAM of freed tensors goes back to the system when the queue is done, a model is released or the RAM runs short) or default (PyTorch's, which keeps it for reuse). Overrides the Configuration setting")
+    add("--max-vram", type=float, default=None, metavar="GB", help="Emulates a GPU with GB of VRAM, to try WanGP as on a smaller GPU: every VRAM figure is that card's and WanGP reserves at most GB - 1.2 (what a card leaves beside the driver and the desktop). The VRAM other programs use counts only when they leave less than that")
+    add("--max-ram", type=float, default=None, metavar="GB", help="A RAM budget for WanGP: the RAM it reserves for fast transfers, keeps free and takes back from the models that are not running is planned within GB, counting what WanGP already uses. The RAM other programs use counts only when they leave less. The reserved RAM stays a share of the PC's real RAM, within the budget. A planning budget, not a hard limit")
+    # Development tools, not listed: a PC with GB of RAM / a GPU with GB of VRAM under real pressure (helper processes lock or hold the rest),
+    # OTHERS GB of it used by the system and other programs (6 GB of RAM, 1.5 GB of VRAM on Windows by default)
+    add("--ram-stress", type=str, default=None, metavar="GB[:OTHERS]", help=argparse.SUPPRESS)
+    add("--vram-stress", type=str, default=None, metavar="GB[:OTHERS]", help=argparse.SUPPRESS)
     add("--vram-allocator", choices=["default", "vmm", "vmm_spill"], default=None, help="VRAM allocator, applied at startup: vmm_spill (MMGP Optimized VRAM Allocator, the default, with RAM spilling: a generation slightly too large for the VRAM can finish, slowly), vmm (the same, an out of memory error when no VRAM is left) or default (PyTorch's). Overrides the Configuration setting")
     add("--prevent-power-throttling", action=argparse.BooleanOptionalAction, default=None, help="Windows: override Configuration / Performance to keep full CPU speed in the background (enabled by default; --no-prevent-power-throttling lets Windows save power instead)")
     add("--server-name", type=str, default="", help="Server name")
@@ -74,6 +82,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--attention", type=str, default="", help="attention mode")
     add("--vae-config", type=str, default="", help="vae config mode")
     add("--process", type=str, default="", help="Process a saved queue (.zip) or settings file (.json) without launching the web UI")
+    add("--offline", action="store_true", help="Never download anything: use only the files already on this computer; a missing file stops the operation with an error")
     add("--deepy-server", action="store_true", help="Serve the Deepy chat and media galleries without the Gradio UI")
     from shared.authentication import add_arguments
     add_arguments(parser)
@@ -101,4 +110,10 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
         configure_llm_io(args.llm_io)
     if args.ask_deepy and not _arg_provided(argv, "--verbose"):
         args.verbose = "0"
+    try:
+        import wgpkernels
+    except ImportError:
+        pass  # Optional on installations using other kernel backends.
+    else:
+        wgpkernels.verbose_level = int(args.verbose)
     return args

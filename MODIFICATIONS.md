@@ -4,6 +4,30 @@ This repository is a fork of [deepbeepmeep/Wan2GP](https://github.com/deepbeepme
 It is **not** an official WanGP release, and its changes are **not endorsed** by the WanGP Licensor. The WanGP Community License 2.0 (`LICENSE.txt`) applies unchanged.
 These notes record the modifications as required by section 4.1(d) of that license.
 
+## 2026-12-07: merge of upstream WanGP v20.41 (`5c3d1d9e`) and the Mac fixes it needed (`mac-v0.2.7`)
+
+Upstream brings mmgp 4.8.0 (written for CUDA), MiniMax H3-Image and P-H3-Image, and many new models. Everything this file lists before stays. New Mac changes:
+
+1. **`mmgp/pinned.py`:** without CUDA, pinned-memory registration is bookkeeping only (`cudaHostRegister`/`Unregister` skipped, no CUDA thread pool, `collect()` uses `torch.mps.synchronize`).
+2. **`shared/mps/device_patch.py`:** the faked device properties gain `L2_cache_size` (1 GB, so `mlp_chunk_rows` leaves MLPs unchunked; tested: unchunked was no slower) and `is_integrated = False`; the faked event gains real timing when `enable_timing=True` (upstream's `_compute_rate` divided by its zero).
+3. **MiniMax H3 `lora_affine.py`, `pdd.py`, `h3_image.py`, `hyperflow.py`, `lora_tables.py`:** float64 work moved to the CPU before the cast (MPS has no float64), as the fork's rule says.
+4. **`shared/image_vae/output.py` `blend_edge_`:** the ramp is built on the CPU in float64, then moved (tested: MPS equals CPU exactly).
+5. **LTX-2 `video_vae.py`:** `frames.is_cuda` became `frames.device.type != "cpu"` (two places), so MPS frames are not handed to numpy.
+6. **`preprocessing/rembg/native.py`:** allows MPS.
+7. **`requirements.txt`:** upstream's, plus `torchcodec==0.17.0` on macOS (`0.10.0` elsewhere). **`setup.py`:** the MPS profile keeps the fork's memory profiles by RAM (3 above 60 GB, 4 above 30 GB, else 5).
+
+Known gaps (CUDA-only upstream code, not fixed): Hi3D `channel_moments`, dwpose, face_analysis.
+
+Measured on an M4 Max (128 GB), PyTorch 2.15.0, same jobs and seeds as 2026-11-01:
+
+| Job | 2026-11-01 (`mac-v0.2.6`) | 2026-12-07 (`mac-v0.2.7`) | Output |
+|---|---|---|---|
+| LTX-2.5 Distilled, 832x480, 97 frames | 154 s | 164 s | compared side by side with November's |
+| Qwen Image Edit 2511, 2 steps | 477 s | 607 s | compared side by side with November's |
+| MiniMax H3 FL2VA Pruned PDD, 512x288, 107 frames | 596 s (34.4 s/step) | 785–833 s (46.6–50.8 s/step) | SSIM 0.989 against the old code's run today |
+
+**The H3 slowdown has two parts.** The November code (`mac-v0.2.6`) run today on the same machine took 753 s (41.8 s/step): about 7 s/step comes from the machine, most likely macOS 26.7.3 (installed 2026-11-10); stopping Docker made no difference. The merge adds about 5–9 s/step; profiling it is left for a later version (owner, 2026-12-07).
+
 ## 2026-11-01: PyTorch 2.15.0 on Apple Silicon (`mac-v0.2.6`)
 
 1. **`setup_config.json`: the `mps` profile pins `torch==2.15.0 torchvision==0.29.2 torchaudio==2.11.1`** (was 2.14.1, 0.29.1, 2.11.0). `torchcodec==0.17.0` is unchanged.
